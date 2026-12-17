@@ -1,9 +1,9 @@
 # fluka-status
 
-`fluka-status <cfg>` reports the per-job state of a grid submission —
+`fluka-status <cfg>` reports the per-job state of a submission —
 PENDING / RUNNING / DONE / FAIL / UNKNOWN — without you having to SSH in
 and run `squeue`/`bjobs`/`condor_q` yourself. It closes the no-polling gap
-called out in [fluka-run](fluka-run): `fluka-run submit` (and `fluka-grid`)
+called out in [fluka-run](fluka-run): `fluka-run` (and `fluka-grid`)
 hand jobs off to the farm and return immediately, and previously the only
 way to know when they were done was to check the batch system by hand.
 It is backed by `fluka.run.status` and `fluka.run.manifest`
@@ -11,13 +11,11 @@ It is backed by `fluka.run.status` and `fluka.run.manifest`
 
 ## The manifest
 
-Every job submitted through the grid path (`fluka-grid`, and
-`fluka-run submit` / `fluka-submit --grid`, which run the grid phase) is
-recorded in a manifest file written next to the run outputs, under
-`general.output`:
+Every successfully submitted job is recorded in a manifest file written
+next to its run outputs, under the actual output directory:
 
 ```
-<general.output>/.fluka_manifest.json
+<output_dir>/.fluka_manifest.json
 ```
 
 Each entry captures the combo, run index/name, run directory, backend,
@@ -25,7 +23,11 @@ parsed job ID, input file, submission timestamp, and a small
 backend-specific `extra` payload used to locate the job's output later
 (see below). `fluka-status` reads this file — nothing else — to know which
 jobs exist and where to look for them; if it's missing or empty,
-`fluka-status` tells you to run `fluka-grid` / `fluka-run submit` first.
+`fluka-status` reports that no jobs were found.
+
+Writers use `flock` on `.fluka_manifest.json.lock` and replace the JSON
+atomically. Leave the lock file in place, even when it is empty. On shared
+storage, the filesystem must support locking across submission hosts.
 
 ## The five states
 
@@ -44,7 +46,7 @@ questions, in order:
 
 1. **Live queue query** — is the job still known to the scheduler?
    (`squeue -j` for SLURM, `bjobs` for LSF, `condor_q` for HTCondor, `tsp -s`
-   for Task-Spooler.) If so, the state is `PENDING` or `RUNNING`.
+   or `ts -s` for Task Spooler.) If so, the state is `PENDING` or `RUNNING`.
 2. **Completion sentinel** — if the job is no longer in the queue, each
    backend's job script self-emits a one-line sentinel file after the FLUKA
    run exits:
@@ -60,9 +62,7 @@ whatever location is guaranteed accessible for it:
 
 - **`ts`** — `<run_dir>/.fluka_status` (local filesystem, same host).
 - **`lsf`** — `<run_dir>/.fluka_status`.
-- **`condor`** — the job's configured `output` file pattern
-  (`job_$(Cluster)_$(Process).out` by default), resolved relative to the
-  run dir.
+- **`condor`** — `<run_dir>/.fluka_status`, transferred back with the job outputs.
 - **`slurm`** — **not** the run directory (compute nodes' local disk isn't
   guaranteed reachable from where you run `fluka-status`). Instead it's
   written under the cluster's shared `farm_out` directory:
@@ -82,27 +82,32 @@ fluka-status sim.yaml               # one-shot table of every job's state
 fluka-status sim.yaml --watch 30    # poll every 30s until all jobs are terminal
 fluka-status sim.yaml --collect     # once all jobs are terminal, run collect+analyze
 fluka-status sim.yaml --json        # emit JSON instead of a table
+fluka-status results_1/ --watch     # monitor a specific output directory
 ```
 
-`--watch` with no value (`--watch` alone, no `SEC`) polls every 15 seconds.
+`--watch` polls every 15 seconds by default. Supply a positive integer
+to change the interval. Use `--watch --collect` to wait for completion.
+Alone, `--collect` checks once. A failed job prevents collection, and
+pending, running or unknown jobs leave results untouched.
 
-`<cfg>` is a `sim.yaml` with a top-level `general:` section (it reads
-`general.output` to locate the manifest — no `grid:`/`submit:` fields of
-its own are needed), same as [fluka-grid](fluka-grid).
+Pass a simulation YAML file for the output chosen by `fluka-run`. The
+directory follows `general.output`, then `submit.output`, then `grid.output`
+when grid parameters are active. Standalone submissions without an explicit
+output use the input stem next to the YAML file.
 
-`--watch` (bare, or `--watch SEC`) re-queries and re-prints the table every
-`SEC` seconds (default 15) until every job has reached a terminal state
-(`DONE` or `FAIL`). `--collect`, once every job is terminal, refuses to
-proceed if any job `FAIL`ed, and otherwise runs the same
-collect-then-analyze step as `fluka-run analyze` — i.e. it is the
-wait-then-analyze counterpart to `fluka-run submit`.
+Pass the actual output directory to inspect a particular launch, including
+a suffixed directory such as `results_1/` or a job submitted by the legacy
+CLI. For `--collect`, use a YAML file pointing to that directory. If you
+ran plain `fluka-submit` on a file with different grid and standalone
+settings, omit the grid section in that analysis config.
 
-## v1 limitation: manifest recording is grid-path only
+## Submission coverage
 
-Manifest recording (`record_job`, in `src/fluka/grid/run.py`) is wired into
-the **grid submission path** — `fluka-grid`, and `fluka-run submit` /
-`fluka-submit --grid` (which run the grid phase before submitting). A plain
-`fluka-submit sim.yaml` invocation, without `--grid`, does **not** currently
-write manifest entries, so `fluka-status` has nothing to report for jobs
-submitted that way. Wiring the standalone `fluka-submit` path into the
-manifest is a follow-up.
+Manifest recording covers grid submissions and every standalone submission mode:
+`fluka-submit sim.yaml`, legacy YAML, direct backend flags, folder mode, and benchmark
+mode. Each successful scheduler submission is recorded immediately, so successful
+jobs remain visible even when another job in the same batch fails.
+
+Dry runs and failed scheduler submissions do not create manifest entries. If a
+scheduler accepts a job but its manifest entry cannot be written, submission exits
+non-zero and reports the recording failure without submitting that job again.

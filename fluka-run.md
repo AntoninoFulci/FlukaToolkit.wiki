@@ -1,82 +1,69 @@
 # fluka-run
 
-`fluka-run <phase> <cfg>` is the whole-simulation orchestrator: a thin
-sequencer, backed by `src/fluka/run/orchestrator.py`, that runs the other
-tools in the right order from a single `sim.yaml`. It has two phases,
-`submit` and `analyze`.
+`fluka-run <cfg>` is the whole-simulation orchestrator: a thin sequencer,
+backed by `src/fluka/run/orchestrator.py`, that runs the other tools in the
+right order from a single `sim.yaml`. It has two entry points: a bare,
+one-shot invocation that launches a simulation, and an `analyze` subcommand
+that collects and post-processes the results afterward.
 
 ```bash
-fluka-run submit sim.yaml
+fluka-run sim.yaml
 fluka-run analyze sim.yaml
 ```
 
-## `submit` phase (grid + submit)
+There is no `submit` subcommand — `fluka-run sim.yaml` (bare) is the launch
+path; see below for exactly what it does.
 
-```python
-def submit_phase(sim_path, *, do_grid: bool) -> None:
-    sim = Path(sim_path)
-    if do_grid:
-        _run_grid(sim)      # fluka.cli.grid.run_sim(sim)
-    _run_submit(sim)        # fluka.cli.submit.run_sim(sim)
-```
+## Bare `fluka-run <cfg>` (compile + grid/submit)
 
-By default `fluka-run submit sim.yaml` first runs the grid phase (equivalent
-to [`fluka-grid sim.yaml`](fluka-grid)) and then submits
-(equivalent to [`fluka-submit sim.yaml`](fluka-submit)). Pass `--no-grid` to
-skip grid generation and submit an already-prepared set of inputs directly:
+1. **Compile, if `custom_exe:` is present.** If the config has a top-level
+   `custom_exe:` section, `fluka-run` compiles it first (equivalent to
+   [`fluka-compile sim.yaml`](fluka-compile)), reusing the cached executable
+   at `exe_path` unless `general.recompile: true` forces a rebuild. If
+   `custom_exe:` is absent, this step is skipped entirely — no executable is
+   compiled, and `general.custom_executable` (if set by hand) is left as-is.
+2. **Grid or submit, based on `grid.parameters`.** If the config has a
+   `grid:` section with a non-empty `parameters:` map, `fluka-run` runs the
+   grid phase (equivalent to [`fluka-grid sim.yaml`](fluka-grid), which
+   generates the parameter grid **and** submits it). Omit `grid.parameters` to select the
+   plain submit phase (equivalent to [`fluka-submit sim.yaml`](fluka-submit)).
+   Either way, if a `custom_exe:` section was compiled in step 1, the
+   resulting executable path is passed straight through — as
+   `FlukaConfig.custom_executable` for the grid path, or `SubmissionConfig.custom_exe`
+   for the submit path — so the job is launched with `rfluka -e <exe_path>`
+   without you having to also set `general.custom_executable` by hand.
 
-```bash
-fluka-run submit --no-grid sim.yaml
-```
+An explicitly empty parameter grid is an error. The launcher checks
+the requested grid before sending jobs.
 
-This is exactly what `fluka-submit --grid sim.yaml` also does — the two
-commands are equivalent entry points into the same code path.
+## Collect and analyze
 
-## `analyze` phase (collect + analysis)
+After the jobs finish, run `fluka-run analyze sim.yaml`. Collection gathers
+`.root` files in `root_files/` under each results parent. It keeps run
+directories, raw units, inputs and status files for analysis. The
+[isotope inventory](fluka-analysis) reads the directory specified by
+`analysis.run`.
 
-```python
-def analyze_phase(sim_path) -> None:
-    sim = Path(sim_path)
-    _run_collect(sim)       # fluka.cli.submit.collect_sim(sim)
-    _run_analysis(sim)      # fluka.cli.analysis.run_sim(sim)
-```
+## Monitor job completion
 
-`fluka-run analyze sim.yaml` first collects each submitted job's `.root`
-output into a `root_files/` directory (the same behavior as
-`fluka.queue.collect_results`, invoked over the current working directory),
-then runs the isotope inventory over the `analysis:` section of `sim.yaml`
-— equivalent to [`fluka-analysis sim.yaml`](fluka-analysis).
-
-## Async by design
-
-`fluka-run` does **not** poll job completion across batch backends. After
-`fluka-run submit`, the jobs are handed off to SLURM/LSF/HTCondor/`ts` and
-run independently on the farm; `fluka-run` returns immediately. `fluka-run`
-itself has no built-in wait loop or status check — for that, use
-[`fluka-status`](fluka-status): it reports each job's state
-(PENDING/RUNNING/DONE/FAIL) and, with `--watch`, polls until every job is
-terminal. `fluka-status --collect` combines the two: wait for all jobs to
-finish, then run the same collect+analyze step as `fluka-run analyze`.
+`fluka-run` returns after submission. [fluka-status](fluka-status) can
+monitor the recorded jobs and start collection once they all succeed.
 
 ```bash
-# 1. generate the grid and submit it
-fluka-run submit sim.yaml
-
-# 2. wait for the farm jobs to finish
-fluka-status sim.yaml --watch
-
-# 3. collect results and run the isotope inventory
-fluka-run analyze sim.yaml
-# ...or do steps 2+3 together:
-fluka-status sim.yaml --collect
+fluka-run sim.yaml
+fluka-status sim.yaml --watch --collect
 ```
+
+Use `--collect` alone for a single status check. See the
+[status page](fluka-status) for output directory selection.
 
 ## Equivalence to standalone commands
 
 | `fluka-run` invocation | Equivalent to |
 |-------------------------|---------------|
-| `fluka-run submit sim.yaml` | `fluka-grid sim.yaml` then `fluka-submit sim.yaml` (i.e. `fluka-submit --grid sim.yaml`) |
-| `fluka-run submit --no-grid sim.yaml` | `fluka-submit sim.yaml` |
+| `fluka-run sim.yaml`, with a `custom_exe:` section | `fluka-compile sim.yaml`, then `fluka-grid sim.yaml` (if `grid.parameters` set) or `fluka-submit sim.yaml`, with the compiled executable passed through as `-e <exe_path>` |
+| `fluka-run sim.yaml`, no `custom_exe:`, with `grid.parameters` | `fluka-grid sim.yaml` (generates the grid **and** submits) |
+| `fluka-run sim.yaml`, no `custom_exe:`, no `grid.parameters` | `fluka-submit sim.yaml` |
 | `fluka-run analyze sim.yaml` | collect results, then `fluka-analysis sim.yaml` |
 
 `fluka-run` always operates on a multi-section `sim.yaml` — see

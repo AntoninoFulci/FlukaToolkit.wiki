@@ -24,12 +24,12 @@ as `general` → `submit` → `grid` (it reuses `submit`'s batch resources, so
    `general.primaries` is set) overwrites the `START` primary count.
 4. Submits every generated run to the configured `general.backend`.
 
-Total jobs submitted = (product of all `grid.parameters` list lengths) ×
+Planned jobs = (product of all `grid.parameters` list lengths) ×
 `grid.runs_per_combo`.
 
 ## The `grid:` config section
 
-From `examples/simple/example.yaml`:
+Example using the bundled copper target template
 
 ```yaml
 general:
@@ -41,8 +41,8 @@ general:
 
 submit:                      # batch resources, reused by grid — see fluka-submit
   max_parallel: 10           # ts slot count (local concurrency)
-  mem: "1500"
-  time: "1-00:00:00"
+  # mem: "1500"
+  # time: "1-00:00:00"
 
 grid:
   parameters:                # each key MUST match a `#define <key>` in example.inp
@@ -66,6 +66,11 @@ friends — see [sim.yaml reference](sim-yaml) for the full schema):
 | `grid` | `parameters` | Map of `#define` key → list of values; the grid is the Cartesian product of all lists. |
 | `grid` | `runs_per_combo` | Number of statistically independent runs (unique seeds) per combination. |
 | `submit` | `max_parallel` | Local task-spooler slot count (`ts -S`); cluster backends also accept `queue`, `mem`, `time`, `ntasks`, `nodes`, `gres`, `ncpu`, `disk`, `condor_max_runtime`, `farm_out`. |
+
+Use a nonempty parameter mapping with a nonempty list for every key.
+Combination names must fit a single directory name. Slashes and symlinked
+workspaces are rejected. Use positive integers for `runs_per_combo`,
+`max_parallel` and `primaries`.
 
 ## Template requirements
 
@@ -103,11 +108,22 @@ results/
     └── ...
 ```
 
-Seeds are unique across the whole output directory; if a duplicate is
-detected, `fluka-grid` reseeds the duplicate `.inp` files in place with
-fresh unique seeds and continues submitting — it does not abort. (This
-differs from the `fluka-submit` / `launch_jobs.py` path, which aborts on
-duplicate seeds.)
+The launcher scans the output directory once and reserves new seeds in
+memory across combinations. It repairs existing duplicates in place. Use
+a fresh output directory to preserve previous runs. To audit seeds without
+changing inputs, run `python -m fluka.grid.run sim.yaml --check-seeds`.
+
+## Submission failures
+
+A scheduler failure for one prepared run does not block independent runs or
+later parameter combinations. `fluka-grid` attempts every prepared submission,
+records only successful jobs in `.fluka_manifest.json`, then reports each
+failure with its combination, run, and scheduler error. Any collected failure
+makes the command exit non-zero after all submission attempts finish.
+
+Configuration, workspace preparation, and seed-processing errors still stop
+immediately because no independent scheduler submission has started for that
+failed unit of work.
 
 ## DPM
 
@@ -126,5 +142,10 @@ fluka-grid sim.yaml
 ```
 
 To generate the grid *and* submit it in one step, use
-[`fluka-submit --grid`](fluka-submit) or `fluka-run submit`
+[`fluka-submit --grid`](fluka-submit) or bare `fluka-run`
 (see [fluka-run](fluka-run)).
+
+Existing run directories are never reused. A launch checks all planned workspaces
+before submitting any job and fails if a directory already exists or two parameter
+combinations produce the same path. Choose a fresh output directory for another
+launch; the module's explicit `--reset` option deletes old results after confirmation.
